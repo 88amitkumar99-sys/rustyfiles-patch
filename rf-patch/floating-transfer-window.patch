@@ -52,7 +52,7 @@ index 9d9b73c..07142e1 100644
      }
      match what {
 diff --git a/crates/rf-app/src/lib.rs b/crates/rf-app/src/lib.rs
-index d89047d..7618b2c 100644
+index d89047d..f90a8f8 100644
 --- a/crates/rf-app/src/lib.rs
 +++ b/crates/rf-app/src/lib.rs
 @@ -155,6 +155,7 @@ mod status_center;
@@ -72,7 +72,7 @@ index d89047d..7618b2c 100644
      if running(cx) == 0 {
          save_and_quit(cx);
          return;
-@@ -1812,6 +1813,7 @@ pub fn main() {
+@@ -1812,9 +1813,17 @@ pub fn main() {
          // the Status Center flyout is its own Acrylic window, opened/closed with `open`
          cx.observe(&ops, |ops, cx| {
              status_center::sync_popup(&ops, cx);
@@ -80,6 +80,16 @@ index d89047d..7618b2c 100644
              status_center::sync_taskbar(&ops, cx);
          })
          .detach();
++        // (a paused copy sends no updates: a change of "Transfer progress" must open or close the transfer window by itself)
++        let shown = ops.clone();
++        cx.observe_global::<settings::Settings>(move |cx| {
++            transfer_window::sync(&shown, cx);
++            status_center::sync_taskbar(&shown, cx);
++        })
++        .detach();
+         cx.set_global(status_center::OpsGlobal(ops));
+         actions::rebind(cx);
+         // (the layout forms of Ctrl+Shift+digit follow the keyboard layout in use)
 diff --git a/crates/rf-app/src/settings_view.rs b/crates/rf-app/src/settings_view.rs
 index 0f15fa1..b75410b 100644
 --- a/crates/rf-app/src/settings_view.rs
@@ -212,12 +222,12 @@ index 2de5803..e05b1db 100644
      #[test]
 diff --git a/crates/rf-app/src/transfer_window.rs b/crates/rf-app/src/transfer_window.rs
 new file mode 100644
-index 0000000..1e3b557
+index 0000000..8a127c7
 --- /dev/null
 +++ b/crates/rf-app/src/transfer_window.rs
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,215 @@
 +//! The transfer window (Settings, "Transfer progress": "Separate window"): the running copies, moves and deletes in a window of
-+//! their own, as File Explorer shows them. It stays on top, moves by its title bar, minimises to the taskbar, and stays when the
++//! their own, as File Explorer shows them. It comes up in front but does not stay on top, moves by its title bar, minimises to the taskbar, and stays when the
 +//! file manager's windows close. It draws the floating card's cards; the work itself stays in `status_center`.
 +
 +use gpui::*;
@@ -328,9 +338,12 @@ index 0000000..1e3b557
 +    let opened = rf_ui::root::open(options, cx, move |window, cx| {
 +        let hwnd = crate::look::window::hwnd_of(window);
 +        rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
-+        if let Err(e) = rf_win::window::set_topmost(hwnd, true) {
-+            log::warn!("transfer window: not on top: {e}");
-+        }
++        // in front once, as it opens; after that other windows may cover it like any other
++        window.on_next_frame(move |_, _| {
++            if let Err(e) = rf_win::window::set_topmost(hwnd, true).and_then(|_| rf_win::window::set_topmost(hwnd, false)) {
++                log::warn!("transfer window: not brought up: {e}");
++            }
++        });
 +        let closing = ops.clone();
 +        window.on_window_should_close(cx, move |window, cx| close_asked(&closing, window, cx));
 +        cx.new(|cx| TransferView { _sub: cx.observe(&ops, |_, _, cx| cx.notify()), ops })
@@ -344,20 +357,22 @@ index 0000000..1e3b557
 +    }
 +}
 +
-+/// The title bar's X. The work goes on; while it does and no file manager window is open, the window only minimises, so that
-+/// a copy never runs with nothing on the screen.
-+fn close_asked(ops: &Entity<Ops>, window: &mut Window, cx: &mut App) -> bool {
-+    if ops.read(cx).running() > 0 && !crate::workspace::any_main_window(cx) {
-+        window.minimize_window();
-+        return false;
-+    }
++/// The title bar's X cancels what the window shows, as File Explorer's does (minimise keeps it going).
++fn close_asked(ops: &Entity<Ops>, _: &mut Window, cx: &mut App) -> bool {
 +    let views = live(ops, cx);
 +    let state = cx.default_global::<State>();
 +    state.window = None;
-+    state.closed_over = seen(&views);
-+    // failures that were on show have been seen
-+    let failed: Vec<u64> = views.iter().filter(|v| v.brief.failed).map(|v| v.id).collect();
-+    ops.update(cx, |o, cx| failed.into_iter().for_each(|id| o.dismiss(id, cx)));
++    // (a cancelled question turns into a plain card of the same operation: that must not bring the window back either)
++    state.closed_over = views.iter().flat_map(|v| [(v.id, false), (v.id, true)]).collect();
++    ops.update(cx, |o, cx| {
++        for v in &views {
++            if matches!(v.stage, Stage::Result(_)) {
++                o.dismiss(v.id, cx);
++            } else {
++                o.cancel_op(v.id, cx);
++            }
++        }
++    });
 +    true
 +}
 +
