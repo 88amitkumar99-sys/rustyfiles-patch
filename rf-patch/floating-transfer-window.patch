@@ -24,15 +24,16 @@ index ebc1ba7..b226fa0 100644
      }
  }
 diff --git a/crates/rf-app/src/i18n_en.rs b/crates/rf-app/src/i18n_en.rs
-index 200245c..d644d36 100644
+index 200245c..9d0d665 100644
 --- a/crates/rf-app/src/i18n_en.rs
 +++ b/crates/rf-app/src/i18n_en.rs
-@@ -2774,6 +2774,8 @@ pub const EN: &[(&str, &str)] = &[
+@@ -2774,6 +2774,9 @@ pub const EN: &[(&str, &str)] = &[
      ("Durum çubuğu", "Status bar"),
      ("Yüzen kart", "Floating card"),
      ("Yalnız Durum Merkezi", "Status Center only"),
 +    ("Ayrı pencere", "Separate window"),
 +    ("Dosya aktarımları", "File transfers"),
++    ("Kilidi aç", "Unlock"),
      ("Hedefi aç", "Open destination"),
      ("Genişlet", "Expand"),
      ("Küçült", "Collapse"),
@@ -222,17 +223,19 @@ index 2de5803..e05b1db 100644
      #[test]
 diff --git a/crates/rf-app/src/transfer_window.rs b/crates/rf-app/src/transfer_window.rs
 new file mode 100644
-index 0000000..8a127c7
+index 0000000..34520db
 --- /dev/null
 +++ b/crates/rf-app/src/transfer_window.rs
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,302 @@
 +//! The transfer window (Settings, "Transfer progress": "Separate window"): the running copies, moves and deletes in a window of
 +//! their own, as File Explorer shows them. It comes up in front but does not stay on top, moves by its title bar, minimises to the taskbar, and stays when the
-+//! file manager's windows close. It draws the floating card's cards; the work itself stays in `status_center`.
++//! file manager's windows close. Its lock button pins it where it is, above every other window, and
++//! until it is unlocked nothing else in it can be pressed. It draws the floating card's cards; the work itself stays in `status_center`.
 +
 +use gpui::*;
 +use rf_core::transfer::Stage;
-+use rf_ui::v_flex;
++use rf_ui::tokens::{caption, window as caption_colors};
++use rf_ui::{FluentBuilder, Icon, IconName, h_flex, v_flex};
 +
 +use crate::settings::TransferProgress;
 +use crate::status_center::{OpView, Ops, OpsGlobal};
@@ -253,6 +256,8 @@ index 0000000..8a127c7
 +    window: Option<AnyWindowHandle>,
 +    /// What the window showed when the user closed it: only something new (or a new question) brings it back.
 +    closed_over: Seen,
++    /// Where the window was pinned with the lock button; while set it cannot be dragged, takes no other presses and stays on top. Kept until the app quits.
++    locked_at: Option<Point<Pixels>>,
 +}
 +impl Global for State {}
 +
@@ -323,10 +328,16 @@ index 0000000..8a127c7
 +        }
 +        None => Bounds::centered(None, want, cx),
 +    };
++    let locked_at = cx.default_global::<State>().locked_at;
++    let bounds = match locked_at {
++        Some(origin) => Bounds::new(origin, want),
++        None => bounds,
++    };
 +    let options = WindowOptions {
 +        window_bounds: Some(WindowBounds::Windowed(bounds)),
-+        // Windows' own title bar: drag, minimise and close come with it
-+        titlebar: Some(TitlebarOptions { title: Some(t!("Dosya aktarımları").into()), ..Default::default() }),
++        // a title bar drawn here (Windows' own cannot hold the lock button)
++        titlebar: Some(TitlebarOptions { title: Some(t!("Dosya aktarımları").into()), appears_transparent: true, ..Default::default() }),
++        app_owns_titlebar_drag: true,
 +        // it must not take the keyboard from what the user is doing
 +        focus: false,
 +        kind: WindowKind::Normal,
@@ -338,10 +349,12 @@ index 0000000..8a127c7
 +    let opened = rf_ui::root::open(options, cx, move |window, cx| {
 +        let hwnd = crate::look::window::hwnd_of(window);
 +        rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
-+        // in front once, as it opens; after that other windows may cover it like any other
-+        window.on_next_frame(move |_, _| {
-+            if let Err(e) = rf_win::window::set_topmost(hwnd, true).and_then(|_| rf_win::window::set_topmost(hwnd, false)) {
-+                log::warn!("transfer window: not brought up: {e}");
++        // in front once, as it opens; after that other windows may cover it, unless it is locked
++        window.on_next_frame(move |_, cx| {
++            let locked = cx.default_global::<State>().locked_at.is_some();
++            stay_on_top(hwnd, true);
++            if !locked {
++                stay_on_top(hwnd, false);
 +            }
 +        });
 +        let closing = ops.clone();
@@ -357,8 +370,78 @@ index 0000000..8a127c7
 +    }
 +}
 +
++fn stay_on_top(hwnd: isize, on: bool) {
++    if let Err(e) = rf_win::window::set_topmost(hwnd, on) {
++        log::warn!("transfer window: stacking not changed: {e}");
++    }
++}
++
++fn toggle_lock(window: &mut Window, cx: &mut App) {
++    let here = window.bounds().origin;
++    let state = cx.default_global::<State>();
++    let lock = state.locked_at.is_none();
++    state.locked_at = lock.then_some(here);
++    // a button pressed before must not answer to Enter or Space now
++    window.blur(cx);
++    let hwnd = crate::look::window::hwnd_of(window);
++    window.on_next_frame(move |_, _| stay_on_top(hwnd, lock));
++    window.refresh();
++}
++
++/// The title, the lock, minimise and close. Only the title drags the window; while it is locked only the lock answers.
++fn title_bar(p: &Palette, title: String, locked: bool, side: Pixels) -> impl IntoElement {
++    let button = |id: &'static str| h_flex().id(id).role(Role::Button).w(caption::BUTTON).h_full().flex_shrink_0().justify_center();
++    let icon = move |name| Icon::new(name).size(side);
++    let (hover, pressed) = (p.hover, p.pressed);
++    let lock_tip = move || if locked { t!("Kilidi aç") } else { t!("Kilitle") };
++    let drag = h_flex().id("transfer-title").h_full().flex_1().min_w_0().pl(caption::START).text_sm().child(title);
++    let drag = if locked { drag } else { drag.window_control_area(WindowControlArea::Drag) };
++    h_flex()
++        .w_full()
++        .h(caption::COMPACT_HEIGHT)
++        .flex_shrink_0()
++        .child(drag)
++        .child(
++            button("transfer-lock")
++                .aria_label(lock_tip())
++                .when(locked, |d| d.bg(pressed))
++                .hover(move |s| s.bg(hover))
++                .tooltip(move |_, cx| rf_ui::tooltip::label(lock_tip(), cx))
++                .on_click(|_, window, cx| toggle_lock(window, cx))
++                .child(icon(if locked { IconName::Lock } else { IconName::LockOpen })),
++        )
++        .child(
++            button("transfer-minimise")
++                .aria_label(t!("Simge durumuna küçült"))
++                .map(|d| {
++                    if locked {
++                        return d.opacity(0.35);
++                    }
++                    d.window_control_area(WindowControlArea::Min).hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed))
++                })
++                .child(icon(IconName::WindowMinimize)),
++        )
++        .child(
++            button("transfer-close")
++                .aria_label(t!("Kapat"))
++                .map(|d| {
++                    if locked {
++                        return d.opacity(0.35);
++                    }
++                    d.window_control_area(WindowControlArea::Close)
++                        .hover(|s| s.bg(rgb(caption_colors::CLOSE_HOVER)).text_color(caption_colors::CLOSE_ICON))
++                        .active(|s| s.bg(rgb(caption_colors::CLOSE_PRESSED)).text_color(caption_colors::CLOSE_ICON))
++                })
++                .child(icon(IconName::WindowClose)),
++        )
++}
++
 +/// The title bar's X cancels what the window shows, as File Explorer's does (minimise keeps it going).
 +fn close_asked(ops: &Entity<Ops>, _: &mut Window, cx: &mut App) -> bool {
++    // locked: not even Alt+F4 or the taskbar's Close
++    if cx.default_global::<State>().locked_at.is_some() {
++        return false;
++    }
 +    let views = live(ops, cx);
 +    let state = cx.default_global::<State>();
 +    state.window = None;
@@ -395,34 +478,39 @@ index 0000000..8a127c7
 +        };
 +        window.set_window_title(&title);
 +        let cards = views.iter().map(|v| crate::transfer_view::card(&self.ops, &p, v, false));
++        let bar = f32::from(caption::COMPACT_HEIGHT);
 +        let height = f32::from(window.viewport_size().height);
-+        div()
-+            .id("transfer-window")
++        let locked = cx.try_global::<State>().is_some_and(|s| s.locked_at.is_some());
++        v_flex()
 +            .size_full()
-+            .overflow_y_scroll()
 +            .bg(p.card_bg)
 +            .text_color(p.text)
++            .child(title_bar(&p, title, locked, caption::ICON.to_pixels(window.rem_size())))
 +            .child(
-+                v_flex()
-+                    .relative()
-+                    .w_full()
-+                    .p_3()
-+                    .gap_2()
-+                    .children(cards)
-+                    // measure the content; the window follows its height
-+                    .child(
-+                        canvas(
-+                            move |b, window, _| {
-+                                let h = f32::from(b.size.height).ceil().min(MAX_HEIGHT);
-+                                if (h - height).abs() > 1. {
-+                                    window.on_next_frame(move |w, _| w.resize(size(px(WIDTH), px(h))));
-+                                }
-+                            },
-+                            |_, _, _, _| {},
-+                        )
-+                        .absolute()
-+                        .inset_0(),
-+                    ),
++                div().id("transfer-window").w_full().flex_1().min_h_0().overflow_y_scroll().child(
++                    v_flex()
++                        .relative()
++                        .w_full()
++                        .p_3()
++                        .gap_2()
++                        .children(cards)
++                        // locked: a sheet over the cards takes every press (the list still scrolls)
++                        .when(locked, |d| d.child(div().id("transfer-locked").absolute().inset_0().block_mouse_except_scroll()))
++                        // measure the content; the window follows its height
++                        .child(
++                            canvas(
++                                move |b, window, _| {
++                                    let h = (f32::from(b.size.height).ceil() + bar).min(MAX_HEIGHT);
++                                    if (h - height).abs() > 1. {
++                                        window.on_next_frame(move |w, _| w.resize(size(px(WIDTH), px(h))));
++                                    }
++                                },
++                                |_, _, _, _| {},
++                            )
++                            .absolute()
++                            .inset_0(),
++                        ),
++                ),
 +            )
 +    }
 +}
