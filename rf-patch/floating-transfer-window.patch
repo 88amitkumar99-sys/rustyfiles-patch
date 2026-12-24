@@ -24,16 +24,17 @@ index ebc1ba7..b226fa0 100644
      }
  }
 diff --git a/crates/rf-app/src/i18n_en.rs b/crates/rf-app/src/i18n_en.rs
-index 200245c..9d0d665 100644
+index 200245c..66fdcdb 100644
 --- a/crates/rf-app/src/i18n_en.rs
 +++ b/crates/rf-app/src/i18n_en.rs
-@@ -2774,6 +2774,9 @@ pub const EN: &[(&str, &str)] = &[
+@@ -2774,6 +2774,10 @@ pub const EN: &[(&str, &str)] = &[
      ("Durum çubuğu", "Status bar"),
      ("Yüzen kart", "Floating card"),
      ("Yalnız Durum Merkezi", "Status Center only"),
 +    ("Ayrı pencere", "Separate window"),
 +    ("Dosya aktarımları", "File transfers"),
 +    ("Kilidi aç", "Unlock"),
++    ("Kilitli. Önce kilidi açın.", "Locked. Unlock first."),
      ("Hedefi aç", "Open destination"),
      ("Genişlet", "Expand"),
      ("Küçült", "Collapse"),
@@ -145,7 +146,7 @@ index f9dfe4a..00798e5 100644
      if LAST.with(|l| l.get()) == (state, windows.len()) {
          return;
 diff --git a/crates/rf-app/src/transfer_view.rs b/crates/rf-app/src/transfer_view.rs
-index 2de5803..e05b1db 100644
+index 2de5803..60c9fc3 100644
 --- a/crates/rf-app/src/transfer_view.rs
 +++ b/crates/rf-app/src/transfer_view.rs
 @@ -60,7 +60,8 @@ pub(crate) fn surface(mode: TransferProgress, status_bar_on: bool, picker: bool)
@@ -173,21 +174,34 @@ index 2de5803..e05b1db 100644
      for id in &stack.shown {
          let Some(v) = views.iter().find(|v| v.id == *id) else { continue };
 -        let card = card(ops, p, v);
-+        let card = card(ops, p, v, true);
++        let card = card(ops, p, v, true, false);
          col = col.child(if animate {
              // slides up and fades in once (the id is the operation's, so a redraw does not restart it)
              card.with_animation(("card-in", v.id as usize), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mb(px(-10. * (1. - t)))).into_any_element()
-@@ -554,7 +556,8 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWind
+@@ -554,7 +556,9 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWind
      Some(col.into_any_element())
  }
  
 -fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
 +/// `details`: a failure's card offers the Status Center (not in the transfer window, which has no button to anchor it to).
-+pub(crate) fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, details: bool) -> Stateful<Div> {
++/// `locked`: the separate window is locked, so the buttons are drawn faded (that window takes the presses itself).
++pub(crate) fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, details: bool, locked: bool) -> Stateful<Div> {
      let id = v.id as usize;
      let shell = v_flex()
          .id(("card", id))
-@@ -590,14 +593,14 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
+@@ -580,24 +584,24 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
+     let dismiss = {
+         let ops = ops.clone();
+         let vid = v.id;
+-        icon_button(("card-dismiss", id), p, L::X, t!("Kapat"), move |_, cx| ops.update(cx, |o, cx| o.dismiss(vid, cx)))
++        faded(icon_button(("card-dismiss", id), p, L::X, t!("Kapat"), move |_, cx| ops.update(cx, |o, cx| o.dismiss(vid, cx))), locked)
+     };
+     let cancel = {
+         let ops = ops.clone();
+         let vid = v.id;
+-        icon_button(("card-cancel", id), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(vid, cx)))
++        faded(icon_button(("card-cancel", id), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(vid, cx))), locked)
+     };
      let green: Hsla = gpui::rgb(0x30D158).into();
      match v.stage {
          Stage::Result(Outcome::Failed) => {
@@ -201,11 +215,57 @@ index 2de5803..e05b1db 100644
                  .child(title(L::CircleAlert, p.danger, v.title.clone()))
                  .child(div().text_xs().text_color(p.text_secondary).child(failure_text(v)))
 -                .child(h_flex().gap_2().items_center().child(details).child(div().flex_1()).child(dismiss))
-+                .child(h_flex().gap_2().items_center().children(details_button).child(div().flex_1()).child(dismiss))
++                .child(h_flex().when(locked, |d| d.opacity(FADED)).gap_2().items_center().children(details_button).child(div().flex_1()).child(dismiss))
          }
          Stage::Result(Outcome::Done) => {
              let open = v.open_dest.clone().map(|dir| {
-@@ -723,6 +726,7 @@ mod tests {
+@@ -623,7 +627,7 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
+                     Some(ms) => crate::status_center::completed_in(ms),
+                     None => t!("Tamamlandı").to_string(),
+                 }))
+-                .child(h_flex().gap_2().items_center().children(open).children(undo).children(own).child(div().flex_1()).child(dismiss))
++                .child(h_flex().when(locked, |d| d.opacity(FADED)).gap_2().items_center().children(open).children(undo).children(own).child(div().flex_1()).child(dismiss))
+         }
+         Stage::Result(Outcome::Cancelled) => shell
+             .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::CircleSlash, p.text_secondary, v.title.clone()))).child(dismiss))
+@@ -631,12 +635,18 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
+         Stage::Asking => shell
+             .child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(title(L::CircleAlert, p.accent, v.title.clone()))).child(cancel))
+             .child(div().text_xs().text_color(p.text_secondary).child(question_text(v)))
+-            .child(h_flex().gap_2().flex_wrap().children(answer_buttons(ops, p, v))),
+-        _ => running_card(ops, p, v, shell, cancel),
++            .child(h_flex().when(locked, |d| d.opacity(FADED)).gap_2().flex_wrap().children(answer_buttons(ops, p, v))),
++        _ => running_card(ops, p, v, shell, cancel, locked),
+     }
+ }
+ 
+-fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>, cancel: AnyElement) -> Stateful<Div> {
++const FADED: f32 = 0.35;
++
++fn faded(button: AnyElement, locked: bool) -> AnyElement {
++    if locked { div().opacity(FADED).child(button).into_any_element() } else { button }
++}
++
++fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>, cancel: AnyElement, locked: bool) -> Stateful<Div> {
+     let id = v.id as usize;
+     let vid = v.id;
+     let accent = if v.paused { p.text_tertiary } else { p.accent };
+@@ -646,12 +656,14 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
+             ops.update(cx, |o, cx| o.toggle_collapsed(vid, cx))
+         })
+     };
++    let fold = faded(fold, locked);
+     let pause = {
+         let ops = ops.clone();
+         icon_button(("card-pause", id), p, if v.paused { L::Play } else { L::Pause }, if v.paused { t!("Devam et") } else { t!("Duraklat") }, move |_, cx| {
+             ops.update(cx, |o, cx| o.toggle_pause(vid, cx))
+         })
+     };
++    let pause = faded(pause, locked);
+     let pct = v.frac.map(|f| crate::i18n::pct(f * 100.0)).unwrap_or_default();
+     let speed = v.pace.speed.filter(|s| *s >= 1.0).map(speed_text);
+     let eta = v.pace.eta_secs.map(eta_text);
+@@ -723,6 +735,7 @@ mod tests {
          assert_eq!(surface(StatusBar, false, false), Surface::Card);
          assert_eq!(surface(FloatingCard, false, false), Surface::Card);
          assert_eq!(surface(StatusCenter, false, false), Surface::Nothing);
@@ -213,7 +273,7 @@ index 2de5803..e05b1db 100644
          // a file dialog of another program gets nothing
          for m in [StatusBar, FloatingCard, StatusCenter] {
              assert_eq!(surface(m, true, true), Surface::Nothing);
-@@ -738,6 +742,7 @@ mod tests {
+@@ -738,6 +751,7 @@ mod tests {
          // no asking window: the dialog asks where the work started
          assert!(question_in_dialog(StatusBar, false));
          assert!(question_in_dialog(FloatingCard, false));
@@ -223,14 +283,16 @@ index 2de5803..e05b1db 100644
      #[test]
 diff --git a/crates/rf-app/src/transfer_window.rs b/crates/rf-app/src/transfer_window.rs
 new file mode 100644
-index 0000000..34520db
+index 0000000..10f63be
 --- /dev/null
 +++ b/crates/rf-app/src/transfer_window.rs
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,365 @@
 +//! The transfer window (Settings, "Transfer progress": "Separate window"): the running copies, moves and deletes in a window of
 +//! their own, as File Explorer shows them. It comes up in front but does not stay on top, moves by its title bar, minimises to the taskbar, and stays when the
 +//! file manager's windows close. Its lock button pins it where it is, above every other window, and
 +//! until it is unlocked nothing else in it can be pressed. It draws the floating card's cards; the work itself stays in `status_center`.
++
++use std::time::Duration;
 +
 +use gpui::*;
 +use rf_core::transfer::Stage;
@@ -359,7 +421,7 @@ index 0000000..34520db
 +        });
 +        let closing = ops.clone();
 +        window.on_window_should_close(cx, move |window, cx| close_asked(&closing, window, cx));
-+        cx.new(|cx| TransferView { _sub: cx.observe(&ops, |_, _, cx| cx.notify()), ops })
++        cx.new(|cx| TransferView { _sub: cx.observe(&ops, |_, _, cx| cx.notify()), ops, warning: 0, _blink: None })
 +    });
 +    match opened {
 +        Ok((handle, _)) => Some(handle),
@@ -388,54 +450,6 @@ index 0000000..34520db
 +    window.refresh();
 +}
 +
-+/// The title, the lock, minimise and close. Only the title drags the window; while it is locked only the lock answers.
-+fn title_bar(p: &Palette, title: String, locked: bool, side: Pixels) -> impl IntoElement {
-+    let button = |id: &'static str| h_flex().id(id).role(Role::Button).w(caption::BUTTON).h_full().flex_shrink_0().justify_center();
-+    let icon = move |name| Icon::new(name).size(side);
-+    let (hover, pressed) = (p.hover, p.pressed);
-+    let lock_tip = move || if locked { t!("Kilidi aç") } else { t!("Kilitle") };
-+    let drag = h_flex().id("transfer-title").h_full().flex_1().min_w_0().pl(caption::START).text_sm().child(title);
-+    let drag = if locked { drag } else { drag.window_control_area(WindowControlArea::Drag) };
-+    h_flex()
-+        .w_full()
-+        .h(caption::COMPACT_HEIGHT)
-+        .flex_shrink_0()
-+        .child(drag)
-+        .child(
-+            button("transfer-lock")
-+                .aria_label(lock_tip())
-+                .when(locked, |d| d.bg(pressed))
-+                .hover(move |s| s.bg(hover))
-+                .tooltip(move |_, cx| rf_ui::tooltip::label(lock_tip(), cx))
-+                .on_click(|_, window, cx| toggle_lock(window, cx))
-+                .child(icon(if locked { IconName::Lock } else { IconName::LockOpen })),
-+        )
-+        .child(
-+            button("transfer-minimise")
-+                .aria_label(t!("Simge durumuna küçült"))
-+                .map(|d| {
-+                    if locked {
-+                        return d.opacity(0.35);
-+                    }
-+                    d.window_control_area(WindowControlArea::Min).hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed))
-+                })
-+                .child(icon(IconName::WindowMinimize)),
-+        )
-+        .child(
-+            button("transfer-close")
-+                .aria_label(t!("Kapat"))
-+                .map(|d| {
-+                    if locked {
-+                        return d.opacity(0.35);
-+                    }
-+                    d.window_control_area(WindowControlArea::Close)
-+                        .hover(|s| s.bg(rgb(caption_colors::CLOSE_HOVER)).text_color(caption_colors::CLOSE_ICON))
-+                        .active(|s| s.bg(rgb(caption_colors::CLOSE_PRESSED)).text_color(caption_colors::CLOSE_ICON))
-+                })
-+                .child(icon(IconName::WindowClose)),
-+        )
-+}
-+
 +/// The title bar's X cancels what the window shows, as File Explorer's does (minimise keeps it going).
 +fn close_asked(ops: &Entity<Ops>, _: &mut Window, cx: &mut App) -> bool {
 +    // locked: not even Alt+F4 or the taskbar's Close
@@ -462,7 +476,87 @@ index 0000000..34520db
 +struct TransferView {
 +    ops: Entity<Ops>,
 +    _sub: Subscription,
++    /// Steps left of the "locked" notice; the lock button is lit on the even ones.
++    warning: u8,
++    _blink: Option<Task<()>>,
 +}
++
++impl TransferView {
++    /// Something was pressed while locked: say so for two seconds and blink the lock.
++    fn warn(&mut self, cx: &mut Context<Self>) {
++        self.warning = 8;
++        cx.notify();
++        // (a new press replaces the running countdown)
++        self._blink = Some(cx.spawn(async move |this, cx| {
++            loop {
++                cx.background_executor().timer(Duration::from_millis(250)).await;
++                let more = this.update(cx, |this, cx| {
++                    this.warning = this.warning.saturating_sub(1);
++                    cx.notify();
++                    this.warning > 0
++                });
++                if !more.unwrap_or(false) {
++                    break;
++                }
++            }
++        }));
++    }
++}
++
++/// The title, the lock, minimise and close. Only the title drags the window; while it is locked only the lock answers.
++fn title_bar(p: &Palette, title: String, locked: bool, glow: bool, side: Pixels, cx: &mut Context<TransferView>) -> impl IntoElement {
++    let button = |id: &'static str| h_flex().id(id).role(Role::Button).w(caption::BUTTON).h_full().flex_shrink_0().justify_center();
++    let icon = move |name| Icon::new(name).size(side);
++    let (hover, pressed) = (p.hover, p.pressed);
++    let lock_tip = move || if locked { t!("Kilidi aç") } else { t!("Kilitle") };
++    let drag = h_flex().id("transfer-title").h_full().flex_1().min_w_0().pl(caption::START).text_sm().child(title);
++    let drag = if locked {
++        drag.on_any_mouse_down(cx.listener(|this, _, _, cx| this.warn(cx)))
++    } else {
++        drag.window_control_area(WindowControlArea::Drag)
++    };
++    h_flex()
++        .w_full()
++        .h(caption::COMPACT_HEIGHT)
++        .flex_shrink_0()
++        .child(drag)
++        .child(
++            button("transfer-lock")
++                .aria_label(lock_tip())
++                .when(locked, |d| d.bg(pressed))
++                .hover(move |s| s.bg(hover))
++                // blinks after a press on the locked window
++                .when(glow, |d| d.bg(rgb(0xFFD65A)).text_color(rgb(0x1F1F1F)))
++                .tooltip(move |_, cx| rf_ui::tooltip::label(lock_tip(), cx))
++                .on_click(|_, window, cx| toggle_lock(window, cx))
++                .child(icon(if locked { IconName::Lock } else { IconName::LockOpen })),
++        )
++        .child(
++            button("transfer-minimise")
++                .aria_label(t!("Simge durumuna küçült"))
++                .map(|d| {
++                    if locked {
++                        return d.opacity(0.35).on_any_mouse_down(cx.listener(|this, _, _, cx| this.warn(cx)));
++                    }
++                    d.window_control_area(WindowControlArea::Min).hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed))
++                })
++                .child(icon(IconName::WindowMinimize)),
++        )
++        .child(
++            button("transfer-close")
++                .aria_label(t!("Kapat"))
++                .map(|d| {
++                    if locked {
++                        return d.opacity(0.35).on_any_mouse_down(cx.listener(|this, _, _, cx| this.warn(cx)));
++                    }
++                    d.window_control_area(WindowControlArea::Close)
++                        .hover(|s| s.bg(rgb(caption_colors::CLOSE_HOVER)).text_color(caption_colors::CLOSE_ICON))
++                        .active(|s| s.bg(rgb(caption_colors::CLOSE_PRESSED)).text_color(caption_colors::CLOSE_ICON))
++                })
++                .child(icon(IconName::WindowClose)),
++        )
++}
++
 +
 +impl Render for TransferView {
 +    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -477,15 +571,19 @@ index 0000000..34520db
 +            format!("{} · {}", crate::i18n::pct(all * 100.0), t!("Dosya aktarımları"))
 +        };
 +        window.set_window_title(&title);
-+        let cards = views.iter().map(|v| crate::transfer_view::card(&self.ops, &p, v, false));
++        let locked = cx.try_global::<State>().is_some_and(|s| s.locked_at.is_some());
++        if !locked {
++            self.warning = 0;
++        }
++        let warning = self.warning;
++        let cards = views.iter().map(|v| crate::transfer_view::card(&self.ops, &p, v, false, locked));
 +        let bar = f32::from(caption::COMPACT_HEIGHT);
 +        let height = f32::from(window.viewport_size().height);
-+        let locked = cx.try_global::<State>().is_some_and(|s| s.locked_at.is_some());
 +        v_flex()
 +            .size_full()
 +            .bg(p.card_bg)
 +            .text_color(p.text)
-+            .child(title_bar(&p, title, locked, caption::ICON.to_pixels(window.rem_size())))
++            .child(title_bar(&p, title, locked, warning % 2 == 1, caption::ICON.to_pixels(window.rem_size()), cx))
 +            .child(
 +                div().id("transfer-window").w_full().flex_1().min_h_0().overflow_y_scroll().child(
 +                    v_flex()
@@ -495,7 +593,32 @@ index 0000000..34520db
 +                        .gap_2()
 +                        .children(cards)
 +                        // locked: a sheet over the cards takes every press (the list still scrolls)
-+                        .when(locked, |d| d.child(div().id("transfer-locked").absolute().inset_0().block_mouse_except_scroll()))
++                        .when(locked, |d| {
++                            d.child(
++                                div()
++                                    .id("transfer-locked")
++                                    .absolute()
++                                    .inset_0()
++                                    .block_mouse_except_scroll()
++                                    .on_any_mouse_down(cx.listener(|this, _, _, cx| this.warn(cx))),
++                            )
++                        })
++                        .when(warning > 0, |d| {
++                            d.child(
++                                h_flex().absolute().inset_0().justify_center().items_center().child(
++                                    h_flex()
++                                        .gap_2()
++                                        .px_3()
++                                        .py_2()
++                                        .rounded(crate::theme::RADIUS)
++                                        .bg(rgb(0x282828))
++                                        .text_color(rgb(0xFFFFFF))
++                                        .text_sm()
++                                        .child(Icon::new(IconName::Lock).size(caption::ICON.to_pixels(window.rem_size())).text_color(rgb(0xFFD65A)))
++                                        .child(t!("Kilitli. Önce kilidi açın.")),
++                                ),
++                            )
++                        })
 +                        // measure the content; the window follows its height
 +                        .child(
 +                            canvas(
