@@ -42,7 +42,7 @@ jobs:
 
       - name: Build
         working-directory: upstream
-        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
 
       - name: Collect files
         shell: pwsh
