@@ -1,0 +1,461 @@
+diff --git a/crates/rf-app/src/background.rs b/crates/rf-app/src/background.rs
+index ebc1ba7..b226fa0 100644
+--- a/crates/rf-app/src/background.rs
++++ b/crates/rf-app/src/background.rs
+@@ -203,13 +203,19 @@ pub fn quit_all(cx: &mut App) {
+     }
+     // Hide first: `remove_window` below bypasses `on_window_should_close`, and the loop's last
+     // `on_window_closed` runs `save_and_quit`'s indexer wait with the windows still up (issue 3699).
+-    crate::workspace::hide_all_windows(cx);
++    // the transfer window stays on screen while there is still work for it to show
++    let working = cx.try_global::<crate::status_center::OpsGlobal>().is_some_and(|g| g.0.read(cx).running() > 0);
++    let keep = crate::transfer_window::handle(cx).filter(|_| working);
++    crate::workspace::hide_all_windows_but(keep, cx);
+     crate::workspace::save_all_sessions(cx);
+     let windows = cx.windows();
+     if !crate::workspace::any_main_window(cx) {
+         crate::quit_when_idle(cx);
+     }
+     for w in windows {
++        if keep.is_some_and(|k| k.window_id() == w.window_id()) {
++            continue;
++        }
+         let _ = w.update(cx, |_, window, _| window.remove_window());
+     }
+ }
+diff --git a/crates/rf-app/src/i18n_en.rs b/crates/rf-app/src/i18n_en.rs
+index 200245c..d644d36 100644
+--- a/crates/rf-app/src/i18n_en.rs
++++ b/crates/rf-app/src/i18n_en.rs
+@@ -2774,6 +2774,8 @@ pub const EN: &[(&str, &str)] = &[
+     ("Durum çubuğu", "Status bar"),
+     ("Yüzen kart", "Floating card"),
+     ("Yalnız Durum Merkezi", "Status Center only"),
++    ("Ayrı pencere", "Separate window"),
++    ("Dosya aktarımları", "File transfers"),
+     ("Hedefi aç", "Open destination"),
+     ("Genişlet", "Expand"),
+     ("Küçült", "Collapse"),
+diff --git a/crates/rf-app/src/last_window.rs b/crates/rf-app/src/last_window.rs
+index 9d9b73c..07142e1 100644
+--- a/crates/rf-app/src/last_window.rs
++++ b/crates/rf-app/src/last_window.rs
+@@ -73,6 +73,10 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
+     crate::hover_tip::shutdown(cx);
+     // menus / flyouts left behind go too
+     for w in cx.windows() {
++        // the transfer window stays: the work it shows goes on
++        if crate::transfer_window::is(w, cx) {
++            continue;
++        }
+         let _ = w.update(cx, |_, window, _| window.remove_window());
+     }
+     match what {
+diff --git a/crates/rf-app/src/lib.rs b/crates/rf-app/src/lib.rs
+index d89047d..7618b2c 100644
+--- a/crates/rf-app/src/lib.rs
++++ b/crates/rf-app/src/lib.rs
+@@ -155,6 +155,7 @@ mod status_center;
+ mod stopped_drives;
+ mod usb_hotkey;
+ mod transfer_view;
++mod transfer_window;
+ mod tags;
+ mod undo;
+ mod preview;
+@@ -732,7 +733,7 @@ mod main_window_min_size_tests {
+ /// cut a copy in half). A window opened meanwhile (second launch) cancels the quit.
+ pub(crate) fn quit_when_idle(cx: &mut App) {
+     // (an app or file the quick search is still starting counts as running work)
+-    let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching();
++    let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching() + usize::from(transfer_window::holds(cx));
+     if running(cx) == 0 {
+         save_and_quit(cx);
+         return;
+@@ -1812,6 +1813,7 @@ pub fn main() {
+         // the Status Center flyout is its own Acrylic window, opened/closed with `open`
+         cx.observe(&ops, |ops, cx| {
+             status_center::sync_popup(&ops, cx);
++            transfer_window::sync(&ops, cx);
+             status_center::sync_taskbar(&ops, cx);
+         })
+         .detach();
+diff --git a/crates/rf-app/src/settings_view.rs b/crates/rf-app/src/settings_view.rs
+index 0f15fa1..b75410b 100644
+--- a/crates/rf-app/src/settings_view.rs
++++ b/crates/rf-app/src/settings_view.rs
+@@ -6750,6 +6750,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
+                     (crate::settings::TransferProgress::StatusBar, t!("Durum çubuğu").into()),
+                     (crate::settings::TransferProgress::FloatingCard, t!("Yüzen kart").into()),
+                     (crate::settings::TransferProgress::StatusCenter, t!("Yalnız Durum Merkezi").into()),
++                    (crate::settings::TransferProgress::Window, t!("Ayrı pencere").into()),
+                 ],
+                 |s, v| s.transfer_progress = v,
+             ),
+diff --git a/crates/rf-app/src/status_center.rs b/crates/rf-app/src/status_center.rs
+index f9dfe4a..00798e5 100644
+--- a/crates/rf-app/src/status_center.rs
++++ b/crates/rf-app/src/status_center.rs
+@@ -401,6 +401,11 @@ impl Ops {
+             .collect()
+     }
+ 
++    /// Every window's operations together, for the transfer window.
++    pub(crate) fn all_views(&self) -> Vec<OpView> {
++        self.views(|_| true)
++    }
++
+     pub(crate) fn views_for(&self, window: AnyWindowHandle, browsers: &[AnyWindowHandle]) -> Vec<OpView> {
+         self.views(|op| shown_in(op.paste_window, window, browsers))
+     }
+@@ -924,8 +929,12 @@ fn start_tracked(
+                     let asking = origin
+                         .filter(|o| browsers.iter().any(|b| b.window_id() == o.window_id()))
+                         .or_else(|| origin.is_none().then(|| browsers.first().copied()).flatten());
+-                    if crate::transfer_view::question_in_dialog(mode, asking.is_some()) {
++                    let own_window = mode == crate::settings::TransferProgress::Window;
++                    // (a side process such as the Dock opens no transfer window: it asks in the dialog)
++                    if crate::transfer_view::question_in_dialog(mode, asking.is_some()) || (own_window && crate::background::side_process()) {
+                         crate::conflict_dialog::show_shared(list, reply, asking.or_else(|| browsers.first().copied()).or(origin), cx);
++                    } else if own_window {
++                        crate::transfer_window::bring_forward(cx);
+                     } else if let Some(w) = asking {
+                         // the question is on the strip or the card of that window: it comes forward as the dialog would have brought it
+                         let _ = w.update(cx, |_, window, _| window.activate_window());
+@@ -2412,7 +2421,9 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
+         State::Error(v) => State::Error((v * 1000.0).round() / 1000.0),
+         s => s,
+     };
+-    let windows = crate::workspace::main_windows(cx);
++    let mut windows = crate::workspace::main_windows(cx);
++    // (its own taskbar button shows the progress too, as File Explorer's does)
++    windows.extend(crate::transfer_window::handle(cx));
+     // (a window opened meanwhile gets the state too)
+     if LAST.with(|l| l.get()) == (state, windows.len()) {
+         return;
+diff --git a/crates/rf-app/src/transfer_view.rs b/crates/rf-app/src/transfer_view.rs
+index 2de5803..e05b1db 100644
+--- a/crates/rf-app/src/transfer_view.rs
++++ b/crates/rf-app/src/transfer_view.rs
+@@ -60,7 +60,8 @@ pub(crate) fn surface(mode: TransferProgress, status_bar_on: bool, picker: bool)
+     match mode {
+         TransferProgress::StatusBar if status_bar_on => Surface::Strip,
+         TransferProgress::StatusBar | TransferProgress::FloatingCard => Surface::Card,
+-        TransferProgress::StatusCenter => Surface::Nothing,
++        // (the separate window is not drawn inside this one: see `transfer_window`)
++        TransferProgress::StatusCenter | TransferProgress::Window => Surface::Nothing,
+     }
+ }
+ 
+@@ -69,7 +70,8 @@ pub(crate) fn surface(mode: TransferProgress, status_bar_on: bool, picker: bool)
+ /// choose button there. Work started on the desktop has no strip or card to ask on. The
+ /// same holds for the Status Center setting and for work with no asking window at all.
+ pub(crate) fn question_in_dialog(mode: TransferProgress, asking_window: bool) -> bool {
+-    mode == TransferProgress::StatusCenter || !asking_window
++    // the separate window asks by itself, wherever the work started
++    mode == TransferProgress::StatusCenter || (!asking_window && mode != TransferProgress::Window)
+ }
+ 
+ // ---------------------------------------------------------------------------------------------
+@@ -543,7 +545,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWind
+     }
+     for id in &stack.shown {
+         let Some(v) = views.iter().find(|v| v.id == *id) else { continue };
+-        let card = card(ops, p, v);
++        let card = card(ops, p, v, true);
+         col = col.child(if animate {
+             // slides up and fades in once (the id is the operation's, so a redraw does not restart it)
+             card.with_animation(("card-in", v.id as usize), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mb(px(-10. * (1. - t)))).into_any_element()
+@@ -554,7 +556,8 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWind
+     Some(col.into_any_element())
+ }
+ 
+-fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
++/// `details`: a failure's card offers the Status Center (not in the transfer window, which has no button to anchor it to).
++pub(crate) fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, details: bool) -> Stateful<Div> {
+     let id = v.id as usize;
+     let shell = v_flex()
+         .id(("card", id))
+@@ -590,14 +593,14 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
+     let green: Hsla = gpui::rgb(0x30D158).into();
+     match v.stage {
+         Stage::Result(Outcome::Failed) => {
+-            let details = {
++            let details_button = details.then(|| {
+                 let ops = ops.clone();
+                 text_button(("card-details", id), p, t!("Ayrıntılar"), false, move |window, cx| open_center(&ops, window, cx))
+-            };
++            });
+             shell
+                 .child(title(L::CircleAlert, p.danger, v.title.clone()))
+                 .child(div().text_xs().text_color(p.text_secondary).child(failure_text(v)))
+-                .child(h_flex().gap_2().items_center().child(details).child(div().flex_1()).child(dismiss))
++                .child(h_flex().gap_2().items_center().children(details_button).child(div().flex_1()).child(dismiss))
+         }
+         Stage::Result(Outcome::Done) => {
+             let open = v.open_dest.clone().map(|dir| {
+@@ -723,6 +726,7 @@ mod tests {
+         assert_eq!(surface(StatusBar, false, false), Surface::Card);
+         assert_eq!(surface(FloatingCard, false, false), Surface::Card);
+         assert_eq!(surface(StatusCenter, false, false), Surface::Nothing);
++        assert_eq!(surface(TransferProgress::Window, true, false), Surface::Nothing);
+         // a file dialog of another program gets nothing
+         for m in [StatusBar, FloatingCard, StatusCenter] {
+             assert_eq!(surface(m, true, true), Surface::Nothing);
+@@ -738,6 +742,7 @@ mod tests {
+         // no asking window: the dialog asks where the work started
+         assert!(question_in_dialog(StatusBar, false));
+         assert!(question_in_dialog(FloatingCard, false));
++        assert!(!question_in_dialog(TransferProgress::Window, false), "the transfer window asks");
+     }
+ 
+     #[test]
+diff --git a/crates/rf-app/src/transfer_window.rs b/crates/rf-app/src/transfer_window.rs
+new file mode 100644
+index 0000000..1e3b557
+--- /dev/null
++++ b/crates/rf-app/src/transfer_window.rs
+@@ -0,0 +1,210 @@
++//! The transfer window (Settings, "Transfer progress": "Separate window"): the running copies, moves and deletes in a window of
++//! their own, as File Explorer shows them. It stays on top, moves by its title bar, minimises to the taskbar, and stays when the
++//! file manager's windows close. It draws the floating card's cards; the work itself stays in `status_center`.
++
++use gpui::*;
++use rf_core::transfer::Stage;
++use rf_ui::v_flex;
++
++use crate::settings::TransferProgress;
++use crate::status_center::{OpView, Ops, OpsGlobal};
++use crate::t;
++use crate::theme::Palette;
++
++/// The card's width and a margin on each side.
++const WIDTH: f32 = 364.;
++/// Past this the list scrolls.
++const MAX_HEIGHT: f32 = 560.;
++const MARGIN: f32 = 24.;
++
++/// What is on show, as (operation, waits for an answer).
++type Seen = Vec<(u64, bool)>;
++
++#[derive(Default)]
++struct State {
++    window: Option<AnyWindowHandle>,
++    /// What the window showed when the user closed it: only something new (or a new question) brings it back.
++    closed_over: Seen,
++}
++impl Global for State {}
++
++fn live(ops: &Entity<Ops>, cx: &App) -> Vec<OpView> {
++    ops.read(cx).all_views().into_iter().filter(|v| v.stage != Stage::Hidden).collect()
++}
++
++fn seen(views: &[OpView]) -> Seen {
++    views.iter().map(|v| (v.id, v.stage == Stage::Asking)).collect()
++}
++
++/// Whether something in `now` was not there when the window was closed.
++fn has_news(now: &[(u64, bool)], closed_over: &[(u64, bool)]) -> bool {
++    now.iter().any(|x| !closed_over.contains(x))
++}
++
++/// The transfer window, while it is open.
++pub(crate) fn handle(cx: &App) -> Option<AnyWindowHandle> {
++    let h = cx.try_global::<State>()?.window?;
++    cx.windows().iter().any(|w| w.window_id() == h.window_id()).then_some(h)
++}
++
++pub(crate) fn is(window: AnyWindowHandle, cx: &App) -> bool {
++    handle(cx).is_some_and(|h| h.window_id() == window.window_id())
++}
++
++/// Whether the window still has something to show: the app does not quit under it.
++pub(crate) fn holds(cx: &App) -> bool {
++    handle(cx).is_some() && cx.try_global::<OpsGlobal>().is_some_and(|g| !live(&g.0, cx).is_empty())
++}
++
++/// Opens or closes the window to match the operations (called from the observer of the ops).
++pub(crate) fn sync(ops: &Entity<Ops>, cx: &mut App) {
++    let wanted = cx.global::<crate::settings::Settings>().transfer_progress == TransferProgress::Window && !crate::background::side_process();
++    let views = if wanted { live(ops, cx) } else { Vec::new() };
++    let open = handle(cx);
++    if views.is_empty() {
++        if let Some(h) = open
++            && h.update(cx, |_, window, _| window.remove_window()).is_ok()
++        {
++            cx.default_global::<State>().window = None;
++        }
++        return;
++    }
++    if open.is_some() || !has_news(&seen(&views), &cx.default_global::<State>().closed_over) {
++        return;
++    }
++    let window = open_window(ops.clone(), cx);
++    cx.default_global::<State>().window = window;
++}
++
++/// A question is waiting: the window comes up from the taskbar.
++pub(crate) fn bring_forward(cx: &mut App) {
++    if let Some(h) = handle(cx) {
++        let _ = h.update(cx, |_, window, _| window.activate_window());
++    }
++}
++
++fn open_window(ops: Entity<Ops>, cx: &mut App) -> Option<AnyWindowHandle> {
++    // the lower right of the main display, with room to grow downwards
++    let want = size(px(WIDTH), px(160.));
++    let bounds = match cx.primary_display() {
++        Some(d) => {
++            let area = d.visible_bounds();
++            let x = area.origin.x + area.size.width - px(WIDTH + MARGIN);
++            let y = area.origin.y + (area.size.height - px(MAX_HEIGHT + MARGIN * 2.)).max(px(0.));
++            Bounds::new(point(x, y), want)
++        }
++        None => Bounds::centered(None, want, cx),
++    };
++    let options = WindowOptions {
++        window_bounds: Some(WindowBounds::Windowed(bounds)),
++        // Windows' own title bar: drag, minimise and close come with it
++        titlebar: Some(TitlebarOptions { title: Some(t!("Dosya aktarımları").into()), ..Default::default() }),
++        // it must not take the keyboard from what the user is doing
++        focus: false,
++        kind: WindowKind::Normal,
++        is_resizable: false,
++        is_minimizable: true,
++        window_background: WindowBackgroundAppearance::Opaque,
++        ..Default::default()
++    };
++    let opened = rf_ui::root::open(options, cx, move |window, cx| {
++        let hwnd = crate::look::window::hwnd_of(window);
++        rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
++        if let Err(e) = rf_win::window::set_topmost(hwnd, true) {
++            log::warn!("transfer window: not on top: {e}");
++        }
++        let closing = ops.clone();
++        window.on_window_should_close(cx, move |window, cx| close_asked(&closing, window, cx));
++        cx.new(|cx| TransferView { _sub: cx.observe(&ops, |_, _, cx| cx.notify()), ops })
++    });
++    match opened {
++        Ok((handle, _)) => Some(handle),
++        Err(e) => {
++            log::warn!("transfer window: {e:#}");
++            None
++        }
++    }
++}
++
++/// The title bar's X. The work goes on; while it does and no file manager window is open, the window only minimises, so that
++/// a copy never runs with nothing on the screen.
++fn close_asked(ops: &Entity<Ops>, window: &mut Window, cx: &mut App) -> bool {
++    if ops.read(cx).running() > 0 && !crate::workspace::any_main_window(cx) {
++        window.minimize_window();
++        return false;
++    }
++    let views = live(ops, cx);
++    let state = cx.default_global::<State>();
++    state.window = None;
++    state.closed_over = seen(&views);
++    // failures that were on show have been seen
++    let failed: Vec<u64> = views.iter().filter(|v| v.brief.failed).map(|v| v.id).collect();
++    ops.update(cx, |o, cx| failed.into_iter().for_each(|id| o.dismiss(id, cx)));
++    true
++}
++
++struct TransferView {
++    ops: Entity<Ops>,
++    _sub: Subscription,
++}
++
++impl Render for TransferView {
++    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let p = Palette::for_window(window);
++        let views = live(&self.ops, cx);
++        // the title carries the progress, so the taskbar button says it while minimised
++        let running: Vec<f32> = views.iter().filter(|v| v.brief.running).filter_map(|v| v.frac).collect();
++        let title = if running.is_empty() {
++            t!("Dosya aktarımları").to_string()
++        } else {
++            let all = running.iter().sum::<f32>() / running.len() as f32;
++            format!("{} · {}", crate::i18n::pct(all * 100.0), t!("Dosya aktarımları"))
++        };
++        window.set_window_title(&title);
++        let cards = views.iter().map(|v| crate::transfer_view::card(&self.ops, &p, v, false));
++        let height = f32::from(window.viewport_size().height);
++        div()
++            .id("transfer-window")
++            .size_full()
++            .overflow_y_scroll()
++            .bg(p.card_bg)
++            .text_color(p.text)
++            .child(
++                v_flex()
++                    .relative()
++                    .w_full()
++                    .p_3()
++                    .gap_2()
++                    .children(cards)
++                    // measure the content; the window follows its height
++                    .child(
++                        canvas(
++                            move |b, window, _| {
++                                let h = f32::from(b.size.height).ceil().min(MAX_HEIGHT);
++                                if (h - height).abs() > 1. {
++                                    window.on_next_frame(move |w, _| w.resize(size(px(WIDTH), px(h))));
++                                }
++                            },
++                            |_, _, _, _| {},
++                        )
++                        .absolute()
++                        .inset_0(),
++                    ),
++            )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
++    use super::has_news;
++
++    #[test]
++    fn a_closed_window_comes_back_only_for_something_new() {
++        let closed = [(1, false), (2, false)];
++        assert!(!has_news(&[(1, false), (2, false)], &closed));
++        assert!(!has_news(&[(2, false)], &closed), "one finished: nothing new");
++        assert!(has_news(&[(2, false), (3, false)], &closed), "a new operation");
++        assert!(has_news(&[(2, true)], &closed), "a new question");
++    }
++}
+diff --git a/crates/rf-app/src/workspace.rs b/crates/rf-app/src/workspace.rs
+index 1b48f59..baba87f 100644
+--- a/crates/rf-app/src/workspace.rs
++++ b/crates/rf-app/src/workspace.rs
+@@ -1820,7 +1820,14 @@ fn timed_close_step<R>(what: &str, f: impl FnOnce() -> R) -> R {
+ 
+ /// Every window, for quit paths that never go through `on_window_should_close` (see `save_and_quit`).
+ pub(crate) fn hide_all_windows(cx: &mut App) {
++    hide_all_windows_but(None, cx);
++}
++
++pub(crate) fn hide_all_windows_but(keep: Option<AnyWindowHandle>, cx: &mut App) {
+     for w in cx.windows() {
++        if keep.is_some_and(|k| k.window_id() == w.window_id()) {
++            continue;
++        }
+         let _ = w.update(cx, |_, window, _| Workspace::hide_window(window));
+     }
+ }
+diff --git a/crates/rf-settings/src/lib.rs b/crates/rf-settings/src/lib.rs
+index 4e128b5..ae45015 100644
+--- a/crates/rf-settings/src/lib.rs
++++ b/crates/rf-settings/src/lib.rs
+@@ -158,6 +158,9 @@ pub enum TransferProgress {
+     /// Only in the Status Center (how it was before).
+     #[serde(rename = "statuscenter")]
+     StatusCenter,
++    /// A window of its own, on top, that stays when the file manager's windows close.
++    #[serde(rename = "window")]
++    Window,
+ }
+ 
+ /// How the "Recent changes heatmap" shows an item's age (Settings → Appearance).
