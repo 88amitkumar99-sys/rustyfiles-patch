@@ -1,4 +1,4 @@
-# Upstream RustyFiles ka code utha kar mera patch lagata hai, phir Windows exe banata hai.
+# Upstream RustyFiles ka code utha kar mera patch lagata hai, phir ek installer (RustyFiles-Setup.exe) banata hai.
 name: Build EXE
 
 on:
@@ -42,18 +42,60 @@ jobs:
 
       - name: Build
         working-directory: upstream
-        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate
 
       - name: Collect files
-        working-directory: upstream
         shell: pwsh
         run: |
-          New-Item -ItemType Directory ../publish | Out-Null
-          $a = 'target/release'
-          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles-elevated.exe", "$a/rustyfiles-launcher.exe", "$a/rustyfiles_dialog.dll", LICENSE ../publish
+          New-Item -ItemType Directory publish | Out-Null
+          $a = 'upstream/target/release'
+          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles-elevated.exe", "$a/rustyfiles_dialog.dll", upstream/LICENSE publish
+          Copy-Item upstream/crates/rf-app/assets/rustyfiles.ico .
 
-      - uses: actions/upload-artifact@v4
+      - name: Make installer
+        shell: pwsh
+        run: |
+          @'
+          [Setup]
+          AppId=RustyFilesFloating
+          AppName=RustyFiles
+          AppVersion=1.3.4
+          DefaultDirName={localappdata}\Programs\RustyFiles
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=lowest
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          SetupIconFile=rustyfiles.ico
+          UninstallDisplayIcon={app}\rustyfiles.exe
+          CloseApplications=force
+          Compression=lzma2
+          SolidCompression=yes
+          OutputDir=out
+          OutputBaseFilename=RustyFiles-Setup
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Desktop shortcut"
+
+          [Files]
+          Source: "publish\*"; DestDir: "{app}"; Flags: ignoreversion
+
+          [Icons]
+          Name: "{userprograms}\RustyFiles"; Filename: "{app}\rustyfiles.exe"; AppUserModelID: "velopack.rustyfiles"
+          Name: "{userdesktop}\RustyFiles"; Filename: "{app}\rustyfiles.exe"; AppUserModelID: "velopack.rustyfiles"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\rustyfiles.exe"; Description: "RustyFiles chalayein"; Flags: nowait postinstall skipifsilent
+          '@ | Set-Content -Encoding utf8 installer.iss
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup *\ISCC.exe" | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Get-ChildItem "C:\Program Files*\Inno Setup *\ISCC.exe" | Select-Object -First 1
+          }
+          & $iscc.FullName installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v7
         with:
-          name: rustyfiles-windows
-          path: publish
+          path: out/RustyFiles-Setup.exe
+          archive: false
           if-no-files-found: error
