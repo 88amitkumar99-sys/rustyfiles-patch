@@ -105,22 +105,93 @@ index 0f15fa1..b75410b 100644
                  |s, v| s.transfer_progress = v,
              ),
 diff --git a/crates/rf-app/src/status_center.rs b/crates/rf-app/src/status_center.rs
-index f9dfe4a..00798e5 100644
+index f9dfe4a..e6c711c 100644
 --- a/crates/rf-app/src/status_center.rs
 +++ b/crates/rf-app/src/status_center.rs
-@@ -401,6 +401,11 @@ impl Ops {
+@@ -74,6 +74,9 @@ pub struct OpState {
+     names_total: usize,
+     /// The user sent its card / strip away (a failure stays up until then).
+     dismissed: bool,
++    /// Its finished card stays in the separate transfer window until the user closes it. Off once
++    /// that window is closed over it, or when it ended while the progress was shown elsewhere.
++    keep: bool,
+     /// Its card is folded to a one-line pill.
+     collapsed: bool,
+     /// Names that already exist, waiting for an answer.
+@@ -126,6 +129,7 @@ impl OpState {
+             names: Vec::new(),
+             names_total: 0,
+             dismissed: false,
++            keep: true,
+             collapsed: false,
+             question: None,
+             paste_window: None,
+@@ -401,6 +405,24 @@ impl Ops {
              .collect()
      }
  
-+    /// Every window's operations together, for the transfer window.
-+    pub(crate) fn all_views(&self) -> Vec<OpView> {
-+        self.views(|_| true)
++    /// Every window's operations together, for the transfer window: as the other places show them,
++    /// but a finished card stays until the user closes it.
++    pub(crate) fn window_views(&self) -> Vec<OpView> {
++        self.ops.iter().map(OpState::window_view).filter(|v| v.stage != Stage::Hidden).collect()
++    }
++
++    #[cfg(test)]
++    fn all_shown(&self) -> Vec<OpView> {
++        self.views(|_| true).into_iter().filter(|v| v.stage != Stage::Hidden).collect()
++    }
++
++    /// The separate window was closed: nothing it showed stays or comes back.
++    pub(crate) fn release(&mut self, ids: &[u64]) {
++        for op in self.ops.iter_mut().filter(|o| ids.contains(&o.id)) {
++            op.keep = false;
++        }
 +    }
 +
      pub(crate) fn views_for(&self, window: AnyWindowHandle, browsers: &[AnyWindowHandle]) -> Vec<OpView> {
          self.views(|op| shown_in(op.paste_window, window, browsers))
      }
-@@ -924,8 +929,12 @@ fn start_tracked(
+@@ -555,6 +577,23 @@ pub(crate) struct OpView {
+ }
+ 
+ impl OpState {
++    fn window_view(&self) -> OpView {
++        let mut v = self.view();
++        let outcome = match self.phase {
++            OpPhase::Done => Outcome::Done,
++            OpPhase::Cancelled => Outcome::Cancelled,
++            // running ones and failures already stay as long as they should
++            OpPhase::Running | OpPhase::Failed(_) => return v,
++        };
++        // (one too short to have had a card does not get one now)
++        if self.keep && !self.dismissed && v.took_ms.is_some_and(|ms| ms >= xfer::CARD_APPEAR_MS) {
++            v.stage = Stage::Result(outcome);
++        } else if !self.keep {
++            v.stage = Stage::Hidden;
++        }
++        v
++    }
++
+     fn view(&self) -> OpView {
+         let running = self.phase == OpPhase::Running;
+         let paused = running && self.paused.load(Ordering::Relaxed);
+@@ -825,6 +864,7 @@ fn start_tracked(
+             let mut helds = Vec::new();
+             let mut full = Vec::new();
+             let _ = entity.update(cx, |ops, cx| {
++                let in_window = cx.global::<crate::settings::Settings>().transfer_progress == crate::settings::TransferProgress::Window;
+                 if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+                     for e in evs {
+                         match e {
+@@ -857,6 +897,7 @@ fn start_tracked(
+                             Ev::Done(r) => {
+                                 finished = true;
+                                 op.ended = Some(Instant::now());
++                                op.keep &= in_window;
+                                 op.question = None;
+                                 ok = matches!(r, Ok(true));
+                                 op.phase = match r {
+@@ -924,8 +965,12 @@ fn start_tracked(
                      let asking = origin
                          .filter(|o| browsers.iter().any(|b| b.window_id() == o.window_id()))
                          .or_else(|| origin.is_none().then(|| browsers.first().copied()).flatten());
@@ -134,7 +205,7 @@ index f9dfe4a..00798e5 100644
                      } else if let Some(w) = asking {
                          // the question is on the strip or the card of that window: it comes forward as the dialog would have brought it
                          let _ = w.update(cx, |_, window, _| window.activate_window());
-@@ -2412,7 +2421,9 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
+@@ -2412,7 +2457,9 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
          State::Error(v) => State::Error((v * 1000.0).round() / 1000.0),
          s => s,
      };
@@ -145,6 +216,27 @@ index f9dfe4a..00798e5 100644
      // (a window opened meanwhile gets the state too)
      if LAST.with(|l| l.get()) == (state, windows.len()) {
          return;
+@@ -2892,6 +2939,20 @@ mod tests {
+         OpState { total, done, phase, ..OpState::new(id, title.into(), Default::default(), Default::default(), Default::default()) }
+     }
+ 
++    #[test]
++    fn a_finished_card_stays_in_the_transfer_window_until_it_is_closed() {
++        let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms)).unwrap();
++        let mut ops = Ops::blank();
++        let mut done = op(1, "copy", OpPhase::Done, 3, 3);
++        done.started = ago(70_000);
++        done.ended = Some(ago(60_000));
++        ops.ops.push(done);
++        assert!(ops.all_shown().is_empty(), "gone everywhere else");
++        assert_eq!(ops.window_views().len(), 1);
++        ops.release(&[1]);
++        assert!(ops.window_views().is_empty());
++    }
++
+     #[test]
+     fn a_window_without_a_status_button_sees_the_running_operation_and_the_failure() {
+         assert_eq!(glance_of(&[]), Glance::default());
 diff --git a/crates/rf-app/src/transfer_view.rs b/crates/rf-app/src/transfer_view.rs
 index 2de5803..60c9fc3 100644
 --- a/crates/rf-app/src/transfer_view.rs
@@ -283,14 +375,14 @@ index 2de5803..60c9fc3 100644
      #[test]
 diff --git a/crates/rf-app/src/transfer_window.rs b/crates/rf-app/src/transfer_window.rs
 new file mode 100644
-index 0000000..10f63be
+index 0000000..5a01de5
 --- /dev/null
 +++ b/crates/rf-app/src/transfer_window.rs
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,366 @@
 +//! The transfer window (Settings, "Transfer progress": "Separate window"): the running copies, moves and deletes in a window of
 +//! their own, as File Explorer shows them. It comes up in front but does not stay on top, moves by its title bar, minimises to the taskbar, and stays when the
 +//! file manager's windows close. Its lock button pins it where it is, above every other window, and
-+//! until it is unlocked nothing else in it can be pressed. It draws the floating card's cards; the work itself stays in `status_center`.
++//! until it is unlocked nothing else in it can be pressed. Finished cards stay until the user closes them. It draws the floating card's cards; the work itself stays in `status_center`.
 +
 +use std::time::Duration;
 +
@@ -324,7 +416,7 @@ index 0000000..10f63be
 +impl Global for State {}
 +
 +fn live(ops: &Entity<Ops>, cx: &App) -> Vec<OpView> {
-+    ops.read(cx).all_views().into_iter().filter(|v| v.stage != Stage::Hidden).collect()
++    ops.read(cx).window_views()
 +}
 +
 +fn seen(views: &[OpView]) -> Seen {
@@ -462,6 +554,7 @@ index 0000000..10f63be
 +    // (a cancelled question turns into a plain card of the same operation: that must not bring the window back either)
 +    state.closed_over = views.iter().flat_map(|v| [(v.id, false), (v.id, true)]).collect();
 +    ops.update(cx, |o, cx| {
++        o.release(&views.iter().map(|v| v.id).collect::<Vec<_>>());
 +        for v in &views {
 +            if matches!(v.stage, Stage::Result(_)) {
 +                o.dismiss(v.id, cx);
