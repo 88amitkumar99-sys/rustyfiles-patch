@@ -7,6 +7,7 @@ Unofficial build of [RustyFiles](https://github.com/gelenmedya/rustyfiles) with 
 ## What Changed
 
 - Separate floating transfer card/window (similar to Windows Explorer) for copy, move, and delete progress.
+- **Stays open:** finished or cancelled transfers stay in the window until you close them.
 - **Lock button:** pins the window in place, keeps it above other windows, and blocks accidental Pause or Cancel.
 - Built on the original RustyFiles codebase (upstream commit `90cf61a`) with only the floating transfer window patch applied on top.
 - Update endpoint changed so official updates do not overwrite this patch.
@@ -22,7 +23,7 @@ Unofficial build of [RustyFiles](https://github.com/gelenmedya/rustyfiles) with 
 
 <img width="480" height="389" alt="Transfer window lock and layout preview" src="https://github.com/user-attachments/assets/b5973006-cdb3-44cf-bbc2-9f2b018e3769" />
 
-### Preview
+### Progress preview
 
 <img width="999" height="256" alt="RustyFiles floating transfer preview" src="https://github.com/user-attachments/assets/a1c5ed0d-1d48-45fd-b71e-f1d38d377760" />
 
@@ -55,4 +56,4 @@ The official RustyFiles README describes this kind of detection on its releases 
 
 ## License
 
-Original project: [gelenmedya/rustyfiles](https://github.com/gelenmedya/rustyfiles) ([MIT License](https://github.com/gelenmedya/rustyfiles))
+Original project: [gelenmedya/rustyfiles](https://github.com/gelenmedya/rustyfiles) ([MIT License](https://github.com/gelenmedya/rustyfiles/blob/main/LICENSE))
