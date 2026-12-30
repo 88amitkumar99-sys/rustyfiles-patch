@@ -24,14 +24,16 @@ index ebc1ba7..b226fa0 100644
      }
  }
 diff --git a/crates/rf-app/src/i18n_en.rs b/crates/rf-app/src/i18n_en.rs
-index 200245c..66fdcdb 100644
+index 200245c..50f7a39 100644
 --- a/crates/rf-app/src/i18n_en.rs
 +++ b/crates/rf-app/src/i18n_en.rs
-@@ -2774,6 +2774,10 @@ pub const EN: &[(&str, &str)] = &[
+@@ -2774,6 +2774,12 @@ pub const EN: &[(&str, &str)] = &[
      ("Durum çubuğu", "Status bar"),
      ("Yüzen kart", "Floating card"),
      ("Yalnız Durum Merkezi", "Status Center only"),
 +    ("Ayrı pencere", "Separate window"),
++    ("Biten aktarımlar pencerede kalsın", "Keep finished transfers in the window"),
++    ("Ayrı pencerede: biten ve iptal edilen aktarımlar siz kapatana kadar görünür", "Separate window: finished and cancelled transfers stay until you close them"),
 +    ("Dosya aktarımları", "File transfers"),
 +    ("Kilidi aç", "Unlock"),
 +    ("Kilitli. Önce kilidi açın.", "Locked. Unlock first."),
@@ -92,11 +94,33 @@ index d89047d..f90a8f8 100644
          cx.set_global(status_center::OpsGlobal(ops));
          actions::rebind(cx);
          // (the layout forms of Ctrl+Shift+digit follow the keyboard layout in use)
+diff --git a/crates/rf-app/src/settings_reset.rs b/crates/rf-app/src/settings_reset.rs
+index 57500ea..ccb2a13 100644
+--- a/crates/rf-app/src/settings_reset.rs
++++ b/crates/rf-app/src/settings_reset.rs
+@@ -221,7 +221,7 @@ const FIELD_NAMES: &[&str] = &[
+     "select_previous_on_up", "decimal_sizes", "binary_prefixes", "calculate_folder_sizes", 
+     "preview_folder_size_on_request", "folder_sizes_on_network", "folder_sizes_everything", 
+     "duplicates_min_mb", "folder_size_on_disk", "fast_file_ops", "copy_disk_kinds", "fast_recycle", 
+-    "copy_verify", "wsl_drop_zone", "copy_speed_limit", "copy_queue_one", "transfer_progress", "status_clear_hours", 
++    "copy_verify", "wsl_drop_zone", "copy_speed_limit", "copy_queue_one", "transfer_progress", "transfer_window_keep", "status_clear_hours", 
+     "thumb_cache_mb", "thumb_disk_cache", "thumb_disk_mb", "show_libraries", 
+     "sidebar_user_folders", "hd_pinned_top", "hd_own_window", "hyperdrive_enabled", "hyperdrive_letters", "sidebar_bin_in_list",
+     "sidebar_recycle_place", "recycle_pin_position", "addons_auto_update", "sidebar_drive_space", 
+@@ -266,7 +266,7 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
+ 
+     (Sub::GeneralLanguage, &["binary_prefixes", "date_format", "decimal_sizes", "language", "quick_setup_closed", "startup", "tips_off"]),
+     (Sub::GeneralStartup, &["quick_setup_closed", "run_in_background", "startup", "startup_pages", "tips_off"]),
+-    (Sub::GeneralOps, &["notify_long_ops", "sound_long_ops", "status_clear_hours", "transfer_progress"]),
++    (Sub::GeneralOps, &["notify_long_ops", "sound_long_ops", "status_clear_hours", "transfer_progress", "transfer_window_keep"]),
+     (Sub::GeneralBackup, &[]),
+     (Sub::GeneralSeasonal, &["seasonal_decor", "seasonal_decor_no_dock", "seasonal_desktop_snow", "seasonal_snow_density", "seasonal_snow_amount", "seasonal_snow_size", "seasonal_snow_speed", "seasonal_snow_sway"]),
+     (Sub::AppearanceTheme, &["accent_color", "app_icon", "backdrop", "background_image", "background_opacity", "font", "hg_freeze_behind", "hg_frost", "hg_refraction", "hg_saturation", "hg_surface", "hg_tint", "icon_theme", "icon_theme_pack", "menu_material", "solid_cleartype", "text_percent", "theme", "theme_folder", "tint"]),
 diff --git a/crates/rf-app/src/settings_view.rs b/crates/rf-app/src/settings_view.rs
-index 0f15fa1..b75410b 100644
+index 0f15fa1..1e75974 100644
 --- a/crates/rf-app/src/settings_view.rs
 +++ b/crates/rf-app/src/settings_view.rs
-@@ -6750,6 +6750,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
+@@ -6750,10 +6750,18 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                      (crate::settings::TransferProgress::StatusBar, t!("Durum çubuğu").into()),
                      (crate::settings::TransferProgress::FloatingCard, t!("Yüzen kart").into()),
                      (crate::settings::TransferProgress::StatusCenter, t!("Yalnız Durum Merkezi").into()),
@@ -104,8 +128,19 @@ index 0f15fa1..b75410b 100644
                  ],
                  |s, v| s.transfer_progress = v,
              ),
+         ),
++        card(
++            p,
++            L::ListChecks,
++            t!("Biten aktarımlar pencerede kalsın"),
++            Some(t!("Ayrı pencerede: biten ve iptal edilen aktarımlar siz kapatana kadar görünür")),
++            sw("transfer-window-keep", p, s.transfer_window_keep, |s, v| s.transfer_window_keep = v),
++        ),
+         // discussion 700
+         card(
+             p,
 diff --git a/crates/rf-app/src/status_center.rs b/crates/rf-app/src/status_center.rs
-index f9dfe4a..e6c711c 100644
+index f9dfe4a..e1a7b3f 100644
 --- a/crates/rf-app/src/status_center.rs
 +++ b/crates/rf-app/src/status_center.rs
 @@ -74,6 +74,9 @@ pub struct OpState {
@@ -131,9 +166,9 @@ index f9dfe4a..e6c711c 100644
      }
  
 +    /// Every window's operations together, for the transfer window: as the other places show them,
-+    /// but a finished card stays until the user closes it.
-+    pub(crate) fn window_views(&self) -> Vec<OpView> {
-+        self.ops.iter().map(OpState::window_view).filter(|v| v.stage != Stage::Hidden).collect()
++    /// but with `keep` (a setting) a finished card stays until the user closes it.
++    pub(crate) fn window_views(&self, keep: bool) -> Vec<OpView> {
++        self.ops.iter().map(|o| if keep { o.window_view() } else { o.view() }).filter(|v| v.stage != Stage::Hidden).collect()
 +    }
 +
 +    #[cfg(test)]
@@ -175,23 +210,25 @@ index f9dfe4a..e6c711c 100644
      fn view(&self) -> OpView {
          let running = self.phase == OpPhase::Running;
          let paused = running && self.paused.load(Ordering::Relaxed);
-@@ -825,6 +864,7 @@ fn start_tracked(
+@@ -825,6 +864,9 @@ fn start_tracked(
              let mut helds = Vec::new();
              let mut full = Vec::new();
              let _ = entity.update(cx, |ops, cx| {
-+                let in_window = cx.global::<crate::settings::Settings>().transfer_progress == crate::settings::TransferProgress::Window;
++                let settings = cx.global::<crate::settings::Settings>();
++                // (turning the setting on later does not bring back what ended while it was off)
++                let kept = settings.transfer_window_keep && settings.transfer_progress == crate::settings::TransferProgress::Window;
                  if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
                      for e in evs {
                          match e {
-@@ -857,6 +897,7 @@ fn start_tracked(
+@@ -857,6 +899,7 @@ fn start_tracked(
                              Ev::Done(r) => {
                                  finished = true;
                                  op.ended = Some(Instant::now());
-+                                op.keep &= in_window;
++                                op.keep &= kept;
                                  op.question = None;
                                  ok = matches!(r, Ok(true));
                                  op.phase = match r {
-@@ -924,8 +965,12 @@ fn start_tracked(
+@@ -924,8 +967,12 @@ fn start_tracked(
                      let asking = origin
                          .filter(|o| browsers.iter().any(|b| b.window_id() == o.window_id()))
                          .or_else(|| origin.is_none().then(|| browsers.first().copied()).flatten());
@@ -205,7 +242,7 @@ index f9dfe4a..e6c711c 100644
                      } else if let Some(w) = asking {
                          // the question is on the strip or the card of that window: it comes forward as the dialog would have brought it
                          let _ = w.update(cx, |_, window, _| window.activate_window());
-@@ -2412,7 +2457,9 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
+@@ -2412,7 +2459,9 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
          State::Error(v) => State::Error((v * 1000.0).round() / 1000.0),
          s => s,
      };
@@ -216,7 +253,7 @@ index f9dfe4a..e6c711c 100644
      // (a window opened meanwhile gets the state too)
      if LAST.with(|l| l.get()) == (state, windows.len()) {
          return;
-@@ -2892,6 +2939,20 @@ mod tests {
+@@ -2892,6 +2941,21 @@ mod tests {
          OpState { total, done, phase, ..OpState::new(id, title.into(), Default::default(), Default::default(), Default::default()) }
      }
  
@@ -229,9 +266,10 @@ index f9dfe4a..e6c711c 100644
 +        done.ended = Some(ago(60_000));
 +        ops.ops.push(done);
 +        assert!(ops.all_shown().is_empty(), "gone everywhere else");
-+        assert_eq!(ops.window_views().len(), 1);
++        assert_eq!(ops.window_views(true).len(), 1);
++        assert!(ops.window_views(false).is_empty(), "the setting is off");
 +        ops.release(&[1]);
-+        assert!(ops.window_views().is_empty());
++        assert!(ops.window_views(true).is_empty());
 +    }
 +
      #[test]
@@ -375,14 +413,15 @@ index 2de5803..60c9fc3 100644
      #[test]
 diff --git a/crates/rf-app/src/transfer_window.rs b/crates/rf-app/src/transfer_window.rs
 new file mode 100644
-index 0000000..5a01de5
+index 0000000..2025449
 --- /dev/null
 +++ b/crates/rf-app/src/transfer_window.rs
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,367 @@
 +//! The transfer window (Settings, "Transfer progress": "Separate window"): the running copies, moves and deletes in a window of
 +//! their own, as File Explorer shows them. It comes up in front but does not stay on top, moves by its title bar, minimises to the taskbar, and stays when the
 +//! file manager's windows close. Its lock button pins it where it is, above every other window, and
-+//! until it is unlocked nothing else in it can be pressed. Finished cards stay until the user closes them. It draws the floating card's cards; the work itself stays in `status_center`.
++//! until it is unlocked nothing else in it can be pressed. Finished cards stay until the user closes them
++//! (unless that is turned off in Settings). It draws the floating card's cards; the work itself stays in `status_center`.
 +
 +use std::time::Duration;
 +
@@ -416,7 +455,7 @@ index 0000000..5a01de5
 +impl Global for State {}
 +
 +fn live(ops: &Entity<Ops>, cx: &App) -> Vec<OpView> {
-+    ops.read(cx).window_views()
++    ops.read(cx).window_views(cx.global::<crate::settings::Settings>().transfer_window_keep)
 +}
 +
 +fn seen(views: &[OpView]) -> Seen {
@@ -765,7 +804,7 @@ index 1b48f59..baba87f 100644
      }
  }
 diff --git a/crates/rf-settings/src/lib.rs b/crates/rf-settings/src/lib.rs
-index 4e128b5..ae45015 100644
+index 4e128b5..f4181be 100644
 --- a/crates/rf-settings/src/lib.rs
 +++ b/crates/rf-settings/src/lib.rs
 @@ -158,6 +158,9 @@ pub enum TransferProgress {
@@ -778,3 +817,20 @@ index 4e128b5..ae45015 100644
  }
  
  /// How the "Recent changes heatmap" shows an item's age (Settings → Appearance).
+@@ -1845,6 +1848,8 @@ pub struct Settings {
+     pub copy_queue_one: bool,
+     /// Where a running operation's progress is shown (see [`TransferProgress`]).
+     pub transfer_progress: TransferProgress,
++    /// The separate transfer window keeps finished and cancelled transfers until the user closes it. On by default.
++    pub transfer_window_keep: bool,
+     /// Finished operations leave the Status Center this many hours after they ended; 0: they stay until cleared (discussion 700).
+     pub status_clear_hours: u32,
+     /// The thumbnail cache's limit in MB (the cache is in memory); `None` = the default, 64 MB, and no key in the file.
+@@ -2726,6 +2731,7 @@ impl Default for Settings {
+             copy_queue_one: false,
+             status_clear_hours: 0,
+             transfer_progress: TransferProgress::StatusBar,
++            transfer_window_keep: true,
+             thumb_cache_mb: None,
+             thumb_disk_cache: true,
+             thumb_disk_mb: None,
