@@ -7,7 +7,7 @@ Unofficial build of [RustyFiles](https://github.com/gelenmedya/rustyfiles) with 
 ## What Changed
 
 - Separate floating transfer card/window (similar to Windows Explorer) for copy, move, and delete progress.
-- **Stays open:** finished or cancelled transfers stay in the window until you close them.
+- **Stays open (on by default):** finished or cancelled transfers stay in the window until you close them. You can turn this off in **Settings** → **Keep finished transfers in the window**.
 - **Lock button:** pins the window in place, keeps it above other windows, and blocks accidental Pause or Cancel.
 - Built on the original RustyFiles codebase (upstream commit `90cf61a`) with only the floating transfer window patch applied on top.
 - Update endpoint changed so official updates do not overwrite this patch.
